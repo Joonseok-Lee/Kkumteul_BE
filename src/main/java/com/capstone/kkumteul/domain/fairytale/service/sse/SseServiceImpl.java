@@ -52,7 +52,8 @@ public class SseServiceImpl implements SseService {
                 emitter.complete(); //sse 스트림 종료
             }
         } catch (IOException | IllegalStateException e) {
-            log.error("SSE 전송 실패 fairytaleId={}", fairytaleId, e);
+            // 앱이 연결을 끊었거나(Broken pipe) 이미 완료된 연결이다. 정상 흐름에서도 생기므로 스택은 남기지 않는다.
+            log.warn("SSE 전송 실패, 연결 정리 fairytaleId={}, event={}, cause={}", fairytaleId, eventName, e.toString());
             sseEmittersMap.remove(fairytaleId, emitter);
         }
     }
