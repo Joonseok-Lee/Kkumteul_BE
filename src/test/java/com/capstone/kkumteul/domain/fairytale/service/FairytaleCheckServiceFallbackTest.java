@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -21,6 +22,7 @@ import java.util.List;
 
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -59,7 +61,10 @@ class FairytaleCheckServiceFallbackTest {
 
         verify(valueOps).set(eq("image:10:3"), eq("done"));
         verify(valueOps, never()).set(eq("vocab:10:3"), anyString());
-        // fallback 은 문단을 조회하지 않고 끝난다. 남은 1회는 삽화 즉시 전송(sendImageReady)의 조회다.
+        // fallback 은 문단을 조회하지 않고 끝난다. 문단 조회는 완료 판단(tts 확인) 뒤 삽화 즉시 전송의 1회뿐이다.
+        InOrder order = inOrder(valueOps, paragraphRepository);
+        order.verify(valueOps).get("tts:10:3");
+        order.verify(paragraphRepository).findByFairytaleIdAndPage(FAIRYTALE_ID, PAGE);
         verify(paragraphRepository, times(1)).findByFairytaleIdAndPage(FAIRYTALE_ID, PAGE);
     }
 

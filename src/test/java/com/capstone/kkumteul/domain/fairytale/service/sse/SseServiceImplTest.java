@@ -17,14 +17,15 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 /**
- * SSE 하트비트 단위 테스트.
- * 모든 연결에 :heartbeat 주석을 보내고, 전송이 실패한 연결만 맵에서 정리한다.
+ * SSE 연결 관리 단위 테스트.
+ * 모든 연결에 :heartbeat 주석을 보내고, 전송(하트비트 · 이벤트)이 실패한 연결만 맵에서 정리한다.
  */
-class SseServiceImplHeartbeatTest {
+class SseServiceImplTest {
 
     private SseServiceImpl service;
     private Map<Long, SseEmitter> emitters;
@@ -79,6 +80,42 @@ class SseServiceImplHeartbeatTest {
         service.sendHeartbeat();
 
         assertThat(emitters).containsEntry(1L, reconnected);
+    }
+
+    @Test
+    @DisplayName("이벤트 전송이 실패하면(IOException · 이미 완료된 연결) 그 연결만 제거")
+    void sendToClientRemovesOnlyFailedEmitter() throws IOException {
+        SseEmitter brokenPipe = mock(SseEmitter.class);
+        SseEmitter completed = mock(SseEmitter.class);
+        SseEmitter healthy = mock(SseEmitter.class);
+        doThrow(new IOException("Broken pipe")).when(brokenPipe).send(any(SseEmitter.SseEventBuilder.class));
+        doThrow(new IllegalStateException("ResponseBodyEmitter has already completed"))
+                .when(completed).send(any(SseEmitter.SseEventBuilder.class));
+        emitters.put(1L, brokenPipe);
+        emitters.put(2L, completed);
+        emitters.put(3L, healthy);
+
+        service.sendToClient(1L, "page_content", "payload");
+        service.sendToClient(2L, "page_content", "payload");
+        service.sendToClient(3L, "page_content", "payload");
+
+        assertThat(emitters).containsOnlyKeys(3L);
+        verify(healthy, times(1)).send(any(SseEmitter.SseEventBuilder.class));
+        verify(healthy, never()).complete();
+    }
+
+    @Test
+    @DisplayName("done 이벤트를 보내면 스트림을 완료한다")
+    void sendToClientCompletesOnDone() throws IOException {
+        SseEmitter emitter = mock(SseEmitter.class);
+        emitters.put(1L, emitter);
+
+        service.sendToClient(1L, "done", "1");
+
+        ArgumentCaptor<SseEmitter.SseEventBuilder> captor = ArgumentCaptor.forClass(SseEmitter.SseEventBuilder.class);
+        verify(emitter).send(captor.capture());
+        verify(emitter).complete();
+        assertThat(payloadOf(captor.getValue())).contains("event:done\n").contains("data:1\n");
     }
 
     private static String payloadOf(SseEmitter.SseEventBuilder builder) {
