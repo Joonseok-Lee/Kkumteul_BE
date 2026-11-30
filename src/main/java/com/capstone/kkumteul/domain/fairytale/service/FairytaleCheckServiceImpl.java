@@ -37,6 +37,16 @@ public class FairytaleCheckServiceImpl implements FairytaleCheckService {
     private static final String SENT_KEY = "sent:%d";
     private static final String DONE = "done";
 
+    /**
+     * 쪽 단위 전체 전송 선점 마커. vocab · image · tts 는 서로 다른 리스너 스레드에서 처리되므로
+     * 여러 스레드가 동시에 "세 작업 완료"를 볼 수 있고, 같은 메시지가 다시 전달될 수도 있다.
+     * 마커를 먼저 잡은 한 스레드만 전체 전송 · 완료 집계를 하고, 이후 같은 쪽의 부분 전송도 막는다.
+     */
+    private static final String PAGE_SENT_KEY = "page_sent:%d:%d";
+    private static final Duration PAGE_SENT_TTL = Duration.ofHours(1);
+
+    private enum SendResult { SENT, ALREADY_SENT, NOT_READY }
+
     @Override
     public void markVocabDone(Long fairytaleId, int page) {
         redisTemplate.opsForValue().set(String.format(VOCAB_KEY, fairytaleId, page), DONE);
@@ -53,7 +63,7 @@ public class FairytaleCheckServiceImpl implements FairytaleCheckService {
         redisTemplate.opsForValue().set(String.format(IMAGE_KEY, fairytaleId, page), DONE);
         log.info("[IMAGE DONE] fairytaleId={}, page={}", fairytaleId, page);
         forceVocabIfStale(fairytaleId, page);
-        if (!checkAndSend(fairytaleId, page)) {
+        if (checkAndSend(fairytaleId, page) == SendResult.NOT_READY) {
             sendImageReady(fairytaleId, page);
         }
     }
@@ -98,6 +108,12 @@ public class FairytaleCheckServiceImpl implements FairytaleCheckService {
 
     // 삽화가 먼저 도착한 쪽: 지금 있는 본문 · 삽화(· 단어 · 음성)로 보낸다. 완료 집계와 Redis 키는 건드리지 않는다.
     private void sendImageReady(Long fairytaleId, int page) {
+        // 전체 전송이 이미 나간 쪽에 삽화 메시지가 다시 온 경우(Kafka 재전달 등)는 보내지 않는다.
+        if (redisTemplate.opsForValue().get(String.format(PAGE_SENT_KEY, fairytaleId, page)) != null) {
+            log.info("[PAGE_IMAGE SKIP] 이미 전체 전송한 쪽 fairytaleId={}, page={}", fairytaleId, page);
+            return;
+        }
+
         List<Paragraph> paragraphs = paragraphRepository.findByFairytaleIdAndPage(fairytaleId, page);
         if (paragraphs.isEmpty()) return;
 
@@ -123,19 +139,27 @@ public class FairytaleCheckServiceImpl implements FairytaleCheckService {
         return new SseEventRes(fairytaleId, page, sentences, vocab, paragraph.getImageUrl(), ttsUrl);
     }
 
-    // sse전송. 세 작업이 모두 끝난 쪽을 보냈으면 true
-    private boolean checkAndSend(Long fairytaleId, int page) {
+    // sse전송. 세 작업이 모두 끝난 쪽을 이 호출이 보냈으면 SENT, 다른 호출이 이미 보냈으면 ALREADY_SENT
+    private SendResult checkAndSend(Long fairytaleId, int page) {
         boolean both = isBothDone(fairytaleId, page);
         log.info("[CHECK] fairytaleId={}, page={}, isBothDone={}", fairytaleId, page, both);
-        if (!both) return false;
+        if (!both) return SendResult.NOT_READY;
+
+        String pageSentKey = String.format(PAGE_SENT_KEY, fairytaleId, page);
+        if (!Boolean.TRUE.equals(redisTemplate.opsForValue().setIfAbsent(pageSentKey, DONE, PAGE_SENT_TTL))) {
+            log.info("[PAGE_CONTENT SKIP] 이미 전체 전송한 쪽 fairytaleId={}, page={}", fairytaleId, page);
+            return SendResult.ALREADY_SENT;
+        }
 
         String ttsUrl = ttsUrlOf(fairytaleId, page);
         List<Paragraph> paragraphs = paragraphRepository.findByFairytaleIdAndPage(fairytaleId, page);
 
         if (paragraphs.isEmpty()) {
+            // 보내지 못했으므로 선점을 풀어, 이후 메시지에서 다시 시도할 수 있게 한다.
+            redisTemplate.delete(pageSentKey);
             sseService.sendToClient(fairytaleId, "error", "문단 데이터 없음");
             log.warn("SSE 발송 실패 - 문단 없음 fairytaleId={}, page={}", fairytaleId, page);
-            return false;
+            return SendResult.NOT_READY;
         }
 
         SseEventRes event = toEvent(fairytaleId, page, paragraphs.getFirst(), ttsUrl);
@@ -150,7 +174,7 @@ public class FairytaleCheckServiceImpl implements FairytaleCheckService {
         Long sent = redisTemplate.opsForValue().increment(String.format(SENT_KEY, fairytaleId));
         log.info("[SENT COUNT] fairytaleId={}, sent={}", fairytaleId, sent);
         checkAndSendDone(fairytaleId, sent);
-        return true;
+        return SendResult.SENT;
     }
 
     @Override
