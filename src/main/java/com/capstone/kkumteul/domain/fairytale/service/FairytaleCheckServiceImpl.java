@@ -4,7 +4,6 @@ import com.capstone.kkumteul.domain.fairytale.entity.Paragraph;
 import com.capstone.kkumteul.domain.fairytale.repository.ParagraphRepository;
 import com.capstone.kkumteul.domain.fairytale.service.sse.SseService;
 import com.capstone.kkumteul.domain.fairytale.web.dto.SseEventRes;
-import com.capstone.kkumteul.domain.vocab.entity.WordEntry;
 import com.capstone.kkumteul.domain.vocab.repository.WordEntryRepository;
 import com.capstone.kkumteul.domain.voice.repository.TtsHistoryRepository;
 import lombok.RequiredArgsConstructor;
@@ -16,7 +15,6 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Optional;
 
 @Slf4j
 @Service
@@ -46,12 +44,18 @@ public class FairytaleCheckServiceImpl implements FairytaleCheckService {
         checkAndSend(fairytaleId, page);
     }
 
+    /**
+     * 삽화는 쪽 생성에서 가장 오래 걸려서, 단어 · 음성을 기다리지 않고 도착 즉시 본문과 함께 보낸다.
+     * 세 작업이 모두 끝나면 checkAndSend 가 같은 쪽을 한 번 더 보낸다. (앱은 쪽 번호로 합친다)
+     */
     @Override
     public void markImageDone(Long fairytaleId, int page) {
         redisTemplate.opsForValue().set(String.format(IMAGE_KEY, fairytaleId, page), DONE);
         log.info("[IMAGE DONE] fairytaleId={}, page={}", fairytaleId, page);
         forceVocabIfStale(fairytaleId, page);
-        checkAndSend(fairytaleId, page);
+        if (!checkAndSend(fairytaleId, page)) {
+            sendImageReady(fairytaleId, page);
+        }
     }
 
     @Override
@@ -92,36 +96,49 @@ public class FairytaleCheckServiceImpl implements FairytaleCheckService {
                 ttsStatus != null && DONE.equals(ttsStatus.split("@")[0]);
     }
 
-    //sse전송
-    private void checkAndSend(Long fairytaleId, int page) {
+    // 삽화가 먼저 도착한 쪽: 지금 있는 본문 · 삽화(· 단어 · 음성)로 보낸다. 완료 집계와 Redis 키는 건드리지 않는다.
+    private void sendImageReady(Long fairytaleId, int page) {
+        List<Paragraph> paragraphs = paragraphRepository.findByFairytaleIdAndPage(fairytaleId, page);
+        if (paragraphs.isEmpty()) return;
+
+        Paragraph paragraph = paragraphs.getFirst();
+        if (paragraph.getImageUrl() == null || paragraph.getImageUrl().isBlank()) return;
+
+        log.info("[PAGE_IMAGE SEND] fairytaleId={}, page={}", fairytaleId, page);
+        sseService.sendToClient(fairytaleId, "page_content", toEvent(fairytaleId, page, paragraph, ttsUrlOf(fairytaleId, page)));
+    }
+
+    private String ttsUrlOf(Long fairytaleId, int page) {
+        String ttsStatus = redisTemplate.opsForValue().get(String.format(TTS_KEY, fairytaleId, page));
+        if (ttsStatus == null) return null;
+        String[] parts = ttsStatus.split("@", 2);
+        return parts.length == 2 && DONE.equals(parts[0]) ? parts[1] : null;
+    }
+
+    private SseEventRes toEvent(Long fairytaleId, int page, Paragraph paragraph, String ttsUrl) {
+        List<String> sentences = List.of(paragraph.getText().split("\n"));
+        SseEventRes.Vocabulary vocab = wordEntryRepository.findByFairytaleIdAndPageNo(fairytaleId, page)
+                .map(w -> new SseEventRes.Vocabulary(w.getWord(), w.getMeaning()))
+                .orElse(null);
+        return new SseEventRes(fairytaleId, page, sentences, vocab, paragraph.getImageUrl(), ttsUrl);
+    }
+
+    // sse전송. 세 작업이 모두 끝난 쪽을 보냈으면 true
+    private boolean checkAndSend(Long fairytaleId, int page) {
         boolean both = isBothDone(fairytaleId, page);
         log.info("[CHECK] fairytaleId={}, page={}, isBothDone={}", fairytaleId, page, both);
-        if (!both) return;
+        if (!both) return false;
 
-        Optional<WordEntry> wordEntry = wordEntryRepository.findByFairytaleIdAndPageNo(fairytaleId, page);
-        String ttsUrl = redisTemplate.opsForValue().get(String.format(TTS_KEY, fairytaleId, page)).split("@")[1];
+        String ttsUrl = ttsUrlOf(fairytaleId, page);
         List<Paragraph> paragraphs = paragraphRepository.findByFairytaleIdAndPage(fairytaleId, page);
 
         if (paragraphs.isEmpty()) {
             sseService.sendToClient(fairytaleId, "error", "문단 데이터 없음");
             log.warn("SSE 발송 실패 - 문단 없음 fairytaleId={}, page={}", fairytaleId, page);
-            return;
+            return false;
         }
 
-        Paragraph paragraph = paragraphs.getFirst();
-        List<String> sentences = List.of(paragraph.getText().split("\n"));
-        SseEventRes.Vocabulary vocab = wordEntry
-                .map(w -> new SseEventRes.Vocabulary(w.getWord(), w.getMeaning()))
-                .orElse(null);
-
-        SseEventRes event = new SseEventRes(
-                fairytaleId,
-                page,
-                sentences,
-                vocab,
-                paragraph.getImageUrl(),
-                ttsUrl
-        );
+        SseEventRes event = toEvent(fairytaleId, page, paragraphs.getFirst(), ttsUrl);
 
         log.info("[PAGE_CONTENT SEND] fairytaleId={}, page={}", fairytaleId, page);
         sseService.sendToClient(fairytaleId, "page_content", event);
@@ -133,6 +150,7 @@ public class FairytaleCheckServiceImpl implements FairytaleCheckService {
         Long sent = redisTemplate.opsForValue().increment(String.format(SENT_KEY, fairytaleId));
         log.info("[SENT COUNT] fairytaleId={}, sent={}", fairytaleId, sent);
         checkAndSendDone(fairytaleId, sent);
+        return true;
     }
 
     @Override
