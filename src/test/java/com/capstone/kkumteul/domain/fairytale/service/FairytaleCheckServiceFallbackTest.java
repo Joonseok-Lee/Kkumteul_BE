@@ -59,7 +59,8 @@ class FairytaleCheckServiceFallbackTest {
 
         verify(valueOps).set(eq("image:10:3"), eq("done"));
         verify(valueOps, never()).set(eq("vocab:10:3"), anyString());
-        verify(paragraphRepository, never()).findByFairytaleIdAndPage(FAIRYTALE_ID, PAGE);
+        // fallback 은 문단을 조회하지 않고 끝난다. 남은 1회는 삽화 즉시 전송(sendImageReady)의 조회다.
+        verify(paragraphRepository, times(1)).findByFairytaleIdAndPage(FAIRYTALE_ID, PAGE);
     }
 
     @Test
