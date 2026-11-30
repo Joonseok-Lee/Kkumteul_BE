@@ -29,7 +29,9 @@
 - `page_content` 는 같은 `pageNo` 로 최대 2번 옴
   - (1) 삽화 도착 즉시: `text` + `imageUrl` (+ 그 시점까지 있는 `vocab` · `ttsUrl`). 완료 집계에는 넣지 않음
   - (2) 삽화 · 단어 · 음성 모두 완료: 전체 값. 완료 집계 +1
-- 앱은 `pageNo` 로 합침. 새 값이 null 인 필드는 이전 값 유지
+  - (2) 는 쪽마다 정확히 1번. 여러 리스너가 동시에 완료를 보거나 같은 메시지가 다시 와도 Redis 선점 마커(`page_sent:{id}:{page}`, TTL 1시간)를 먼저 잡은 쪽만 보냄. (2) 를 보낸 뒤에는 (1) 도 다시 보내지 않음
+  - 두 이벤트의 도착 순서는 보장하지 않음. 드물게 (2) 뒤에 (1) 이 올 수 있음
+- 앱은 `pageNo` 로 합침. 새 값이 null 인 필드는 이전 값 유지 (그래서 (2) 뒤에 (1) 이 와도 값이 되돌아가지 않음)
 - 끊긴 사이에 보낸 이벤트는 다시 오지 않음 → 앱은 재연결 전 `GET /api/fairytales/{id}` 로 채움(현행 유지)
 
 ## 3. 백엔드 작업 (Kkumteul_BE, 브랜치 `fix/sse-image-delivery`)
@@ -39,6 +41,7 @@
 - [x] `nginx/conf.d/default.conf`: `/api/fairytales/{id}/sse` 정규식 location — `proxy_buffering off`, `proxy_cache off`, `proxy_set_header Connection ""`, `proxy_read_timeout 1h`, `proxy_send_timeout 1h`
 - [x] 단위 테스트: 삽화 먼저 도착 시 부분 전송 1회 · 집계 없음, 세 작업 완료 시 전체 전송 1회 · 키 삭제 · 집계, 하트비트 전송 · 실패 emitter 정리, 다른 emitter 는 지우지 않음
 - [x] 기존 `FairytaleCheckServiceFallbackTest` 단언 수정: 삽화 즉시 전송이 문단을 읽으므로 `never().findByFairytaleIdAndPage` 는 더 이상 성립하지 않음
+- [x] 쪽 단위 전체 전송 선점(`setIfAbsent("page_sent:{id}:{page}", ttl 1h)`): 동시 완료 판단 시 전체 전송 · 완료 집계 중복(→ `done` 조기 전송) 방지, 전체 전송 뒤 삽화 재전달 시 부분 전송 방지. 문단이 없어 못 보내면 선점 해제
 
 ## 4. 프론트 작업 (StarBooks_FE)
 
